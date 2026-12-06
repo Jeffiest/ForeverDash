@@ -1,0 +1,8 @@
+# built zips (python tools/build.py)
+dist/
+*.zip
+
+# Windows and macOS clutter
+Thumbs.db
+desktop.ini
+.DS_Store
