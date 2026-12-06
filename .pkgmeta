@@ -1,0 +1,14 @@
+# For the BigWigs packager (GitHub Actions), if this addon is ever built from a repository.
+# The libraries are kept in Libs/ as tested on WoW Forever, so no externals are fetched.
+package-as: ForeverDash
+
+manual-changelog:
+  filename: CHANGELOG.md
+  markup-type: markdown
+
+ignore:
+  - .pkgmeta
+  - .github
+  - .gitignore
+  - .gitattributes
+  - tools

@@ -1,5 +1,15 @@
 # ForeverDash changelog
 
+## 1.1.0
+
+- **Settings window:** a **Settings** button in the Dash window (or `/dash settings`) sets your delivery fee, fee offers, paying ahead, the whisper keyword and replies, the map arrow, dotted lines, flight paths, the GPS and your ad text.
+- **Flat fee:** charge the same fee for every order, near or far, instead of per minute of travel (`/dash fee flat 1g`, or in Settings).
+- **Fee offers:** customers can offer a different delivery fee when they order (`offer 50s`) or later (the **Offer fee** button, `/dash offer 50s`, or a whispered `offer 50s`). The dasher takes it, refuses it, or counters with another amount. An offer of the full fee or more is taken on its own, and you can take every offer above an amount without being asked, or turn offers off.
+- **Paying ahead:** items that cost your limit or more (5 gold by default; `0` turns it off) are paid for before you buy them. The customer mails the money (**Fill in mail** fills in the form for them) or trades it to you. ForeverDash sees the payment in your mailbox or the trade, holds those items back until then, and takes it off what they owe at delivery. `/dash paid Name 5g` marks a payment by hand, and a cancelled order reminds you to mail the money back.
+- `/dash find` shows each dasher's fee type and whether they take offers.
+- The ad's `{fee}` now reads "1s per minute of travel" or "a flat 1g". An ad text from 1.0.0 that says "{fee} per minute of travel" still reads right.
+- Works with 1.0.0: orders still go both ways, and older customers see payment requests as normal messages. Fee offers need 1.1.0 on both sides.
+
 ## 1.0.0
 
 First release.

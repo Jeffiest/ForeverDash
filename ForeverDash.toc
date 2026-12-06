@@ -1,14 +1,16 @@
 ## Interface: 16001
 ## Title: |cffff6a00Forever|rDash
 ## Notes: Run a delivery service: take item orders from other players, get routed to the vendor, bank or auction house that has the item, then to the customer. /dash
-## Version: 1.0.0
+## Version: 1.1.0
 ## Author: Jeffie
 ## IconTexture: Interface\Icons\Ability_Rogue_Sprint
 ## OptionalDeps: WaypointUI, Blackthornes_TS, NaowhForever, Auctionator
 ## SavedVariables: ForeverDashDB
 ## X-License: MIT
+## X-Website: https://github.com/Jeffiest/ForeverDash
 ## X-Curse-Project-ID: 1857107
 
 embeds.xml
 ForeverDash.lua
 GPS.lua
+Settings.lua

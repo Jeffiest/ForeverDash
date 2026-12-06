@@ -57,6 +57,7 @@ local K = {
     MARKET_FRESH = 900,       -- seconds auction listings you looked at count as the current price
     PRICE_SLACK = 200,        -- copper: a price this much (or 5%) over the quote asks the customer again
     PRICE_NAG = 300,          -- seconds before reminding you that a customer hasn't answered a new price
+    OFFER_WAIT = 120,         -- seconds before telling a customer their fee offer hasn't been answered
     -- Travel estimates.
     WALK_FACTOR = 1.3,        -- roads and hills: the way is longer than the straight line
     FLIGHT_SPEED = 30,        -- yards per second on a flight path
@@ -78,7 +79,11 @@ local COLORS = {
 
 local DEFAULTS = {
     open = false, nav = true, replies = true, lines = true, flights = true, keyword = "!dash",
-    fee = { perMin = 100, base = 0, cap = 10000 },   -- copper: 1s per minute of travel, at most 1g
+    -- copper. mode "time": 1s per minute of travel, at most 1g (a cap of 0 = none); "flat": the same fee for every order
+    fee = { mode = "time", perMin = 100, base = 0, cap = 10000, flat = 10000 },
+    haggle = { allow = true, autoAccept = 0 },   -- customers may offer a different fee; offers this high are taken on their own (0 = always ask)
+    payAhead = 50000,      -- copper: items costing this much or more are paid for before you buy them (0 = never)
+    mailSeen = {},         -- mailed payments already counted: { sender, money, sent }
     vendors = {}, places = { ah = {}, bank = {} }, orders = {}, history = {},
     knownFlights = {},     -- [character] = { [continent map ID] = { [taxi node ID] = true } }, read at flight masters
     speeds = {},           -- [character] = fastest ground speed seen (yards per second)
@@ -751,15 +756,36 @@ local function Trip(o)
     if a and b then return a + K.SHOP_SECONDS + b end
 end
 
--- The fee: start fee + per minute of the trip (at least one minute), capped (a max of 0 = no cap).
--- An unknown trip counts as 10 minutes.
+-- The fee: a fee the customer and you agreed on, your flat fee, or start fee + per minute of the trip
+-- (at least one minute), capped (a max of 0 = no cap). An unknown trip counts as 10 minutes.
 local function Fee(o)
     local f = db.fee
     local secs = Trip(o)
     local minutes = secs and math.max(1, math.ceil(secs / 60)) or 10
+    if o.agreedFee then return o.agreedFee, minutes end
+    if f.mode == "flat" then return f.flat, minutes end
     local fee = f.base + minutes * f.perMin
     if f.cap > 0 then fee = math.min(fee, f.cap) end
     return fee, minutes
+end
+
+-- What you charge, in words: "1s per minute of travel (5s to start, 1g at most)" or "a flat 1g".
+-- short leaves out the start fee and the maximum (for the ad).
+function Dash.FeeText(short)
+    local f = db.fee
+    if f.mode == "flat" then return "a flat " .. MoneyText(f.flat) end
+    local text = MoneyText(f.perMin) .. " per minute of travel"
+    if short then return text end
+    local extra = {}
+    if f.base > 0 then extra[#extra + 1] = MoneyText(f.base) .. " to start" end
+    if f.cap > 0 then extra[#extra + 1] = MoneyText(f.cap) .. " at most" end
+    if #extra > 0 then text = text .. " (" .. table.concat(extra, ", ") .. ")" end
+    return text
+end
+
+-- What the customer still pays at the trade: the quote less what they paid ahead.
+function Dash.Owed(o)
+    return math.max(0, (o.quote or 0) - (o.prepaid or 0))
 end
 
 -- The price for a new order: live prices when you're at the vendor or auction house, otherwise the
@@ -847,13 +873,18 @@ local function Alert(text)
 end
 
 -- A message to an order's customer: their ForeverDash shows it, or it is whispered.
--- quote overrides the price sent along (a new price that still needs their OK).
-local function Tell(o, code, text, quote)
+-- quote overrides the price sent along (a new price that still needs their OK). extra is "TAG:amount"
+-- for newer versions (FEE, DEAL, NO, CT: the delivery fee and offers; PAY, PAID: paying ahead); older
+-- versions ignore it and just show the text.
+local function Tell(o, code, text, quote, extra)
     if o.test then
         Print("|cff888888(test) to the customer:|r " .. text)
     elseif o.hasAddon then
         if not IsOffline(o.customer) then
-            SendTo(o.customer, "ST", o.oid, code, quote or o.quote or 0, o.eta and math.floor(o.eta) or "", text)
+            -- a message is cut at 250 characters: shorten the text, so the tag after it arrives whole
+            local room = 250 - (26 + #tostring(o.oid) + #code + #(extra or ""))
+            if #text > room then text = text:sub(1, room - 3) .. "..." end
+            SendTo(o.customer, "ST", o.oid, code, quote or o.quote or 0, o.eta and math.floor(o.eta) or "", text, extra)
         end
     else
         Whisper(o.customer, text)
@@ -951,14 +982,24 @@ local function PickLabel(o)
 end
 
 local function Finish(o, code, text, paid)
+    local prepaid = o.prepaid or 0
+    if text and code ~= "DONE" and prepaid > 0 then
+        text = text .. (" I'll mail back the %s you paid ahead."):format(MoneyText(prepaid))
+    end
     if text then Tell(o, code, text) end
     db.orders[o.key] = nil
-    if code == "DONE" then
+    if code == "DONE" or prepaid > 0 then
+        paid = code == "DONE" and ((paid or 0) + prepaid) or 0
         table.insert(db.history, 1, { customer = Short(o.customer), item = ItemName(o.itemID, o.name),
-            qty = o.qty, paid = paid or 0, at = time(), test = o.test })
+            qty = o.qty, paid = paid, refund = code ~= "DONE" and prepaid or nil, at = time(), test = o.test })
         while #db.history > 25 do table.remove(db.history) end
+    end
+    if code == "DONE" then
         Print(("delivered %s to %s%s."):format(What(o), Short(o.customer),
-            (paid and paid > 0) and (" - collected " .. MoneyText(paid)) or ""))
+            paid > 0 and (" - collected " .. MoneyText(paid)) or ""))
+    elseif prepaid > 0 then
+        Alert(("%s's order (%s) ended, and they paid you %s ahead - mail it back to them."):format(Short(o.customer),
+            What(o), MoneyText(prepaid)))
     end
     Dash.Changed()
     if Dash.Refresh then Dash.Refresh() end
@@ -972,16 +1013,23 @@ function Dash.Accept(o)
     if not o.ready then Replan(o) end
     Quote(o)
     o.eta = Trip(o)
+    -- a flat or agreed fee doesn't depend on the trip, so the minutes aren't shown
+    local fee = MoneyText(o.fee) .. " delivery"
+    if not (o.agreedFee or db.fee.mode == "flat") then fee = fee .. (" (~%d min)"):format(o.minutes) end
     local price
     if o.itemCost then
-        price = ("%s%s for the items + %s delivery (~%d min) = %s"):format(o.costLive and "" or "about ",
-            MoneyText(o.itemCost), MoneyText(o.fee), o.minutes, MoneyText(o.quote))
+        price = ("%s%s for the items + %s = %s"):format(o.costLive and "" or "about ", MoneyText(o.itemCost), fee,
+            MoneyText(o.quote))
     else
-        price = ("the item's price + %s delivery (~%d min)"):format(MoneyText(o.fee), o.minutes)
+        price = "the item's price + " .. fee
     end
-    Tell(o, "ACC", ("Accepted: %s. Cost: %s. If the items cost more, I'll ask you first. ETA %s. You pay when we trade.")
-        :format(What(o), price, o.eta and ("about " .. TimeText(o.eta)) or "unknown"))
+    local limit = db.payAhead or 0
+    local ahead = limit > 0 and (o.itemCost or 0) >= limit and not o.ready
+    Tell(o, "ACC", ("Accepted: %s. Cost: %s. If the items cost more, I'll ask you first. ETA %s.%s")
+        :format(What(o), price, o.eta and ("about " .. TimeText(o.eta)) or "unknown",
+        ahead and "" or " You pay when we trade."), nil, "FEE:" .. o.fee)
     Print(("accepted %s for %s. Your next stop is on the map."):format(What(o), Short(o.customer)))
+    Dash.CheckPayAhead(o)
     Dash.Changed()
     if Dash.GPS and db.gps.auto then Dash.GPS.Show(true) end
 end
@@ -1036,6 +1084,7 @@ function Dash.SetPrice(o, itemCost)
         Tell(o, "PRICE", ("Good news: %s cost %s, so you pay %s instead of %s."):format(What(o), MoneyText(itemCost),
             MoneyText(newQuote), MoneyText(oldQuote)))
         Print(("told %s the lower price: %s."):format(Short(o.customer), MoneyText(newQuote)))
+        Dash.CheckPayAhead(o)
     else
         o.awaitingOK = { itemCost = itemCost, quote = newQuote, at = time() }
         local text = ("Price update: %s costs %s%s. New total %s (was %s), with %s delivery."):format(What(o),
@@ -1059,8 +1108,185 @@ function Dash.PriceOK(o)
     local p = o and o.awaitingOK
     if not (p and db.orders[o.key]) then return end
     o.itemCost, o.quote, o.awaitingOK = p.itemCost, p.quote, nil
-    Tell(o, "ACC", ("Thanks! New price confirmed: you pay %s when we trade."):format(MoneyText(o.quote)))
-    Alert(("%s OK'd the new price (%s) - go ahead and buy %s."):format(Short(o.customer), MoneyText(o.quote), What(o)))
+    Tell(o, "ACC", ("Thanks! New price confirmed: %s in all."):format(MoneyText(o.quote)))
+    Dash.CheckPayAhead(o)
+    if o.payAhead then
+        Print(("%s OK'd the new price (%s). Wait for them to pay %s ahead before you buy."):format(Short(o.customer),
+            MoneyText(o.quote), MoneyText(o.payAhead)))
+    else
+        Alert(("%s OK'd the new price (%s) - go ahead and buy %s."):format(Short(o.customer), MoneyText(o.quote), What(o)))
+    end
+    Dash.Changed()
+    if Dash.Refresh then Dash.Refresh() end
+end
+
+-- ---- paying ahead -------------------------------------------------------------------------------
+
+-- Items that cost your pay-ahead limit or more are paid for before you buy them: the customer mails
+-- you the money (the subject "Dash <order number>" helps) or trades it to you. Asks for what is still
+-- missing whenever the item cost changes, and tells the customer when it isn't needed after all.
+function Dash.CheckPayAhead(o)
+    if not (o and o.status == "ACC" and db.orders[o.key]) then return end
+    local limit = tonumber(db.payAhead) or 0
+    local due = 0
+    if limit > 0 and (o.itemCost or 0) >= limit and not o.ready and (o.bought or 0) == 0 and (o.spent or 0) == 0 then
+        due = math.max(0, o.itemCost - (o.prepaid or 0))
+    end
+    if due == (o.payAhead or 0) then return end
+    local was = o.payAhead
+    o.payAhead = due > 0 and due or nil
+    if due > 0 then
+        local got = (o.prepaid or 0) > 0 and ("Got %s, thanks. "):format(MoneyText(o.prepaid)) or ""
+        Tell(o, "ACC", ("%s%s costs %s, so I need the money for it before I buy it. Please mail me %s (subject: Dash %s) or trade it to me. The %s delivery is paid when we trade.")
+            :format(got, What(o), MoneyText(o.itemCost), MoneyText(due), o.oid, MoneyText(o.fee or 0)), nil, "PAY:" .. due)
+        Print(("%s costs %s: %s pays %s ahead (by mail or trade) before you buy it."):format(What(o),
+            MoneyText(o.itemCost), Short(o.customer), MoneyText(due)))
+        if o.test then
+            Print("|cff888888(test) the practice customer will pay in 3 seconds.|r")
+            C_Timer.After(3, function() Safely(Dash.GotPayment, o, due, "(test)") end)
+        end
+    elseif was then
+        Tell(o, "ACC", ("No need to pay ahead anymore - you pay %s when we trade."):format(MoneyText(Dash.Owed(o))),
+            nil, "PAID:" .. (o.prepaid or 0))
+    end
+    Dash.Changed()
+end
+
+-- Money a customer paid ahead (by mail, in a trade, or typed in with /dash paid).
+function Dash.GotPayment(o, amount, how)
+    if not (o and db.orders[o.key] and amount and amount > 0) then return end
+    o.prepaid = (o.prepaid or 0) + math.floor(amount)
+    o.payAhead = nil
+    Dash.CheckPayAhead(o)   -- asks for the rest when it isn't enough
+    if o.payAhead then
+        Alert(("%s sent %s %s - %s still to come."):format(Short(o.customer), MoneyText(amount), how or "",
+            MoneyText(o.payAhead)))
+    else
+        Tell(o, "ACC", ("Got your %s - thanks! I'm getting your %s now. You pay the other %s when we trade."):format(
+            MoneyText(amount), What(o), MoneyText(Dash.Owed(o))), nil, "PAID:" .. o.prepaid)
+        Alert(("%s paid %s ahead %s - go get %s."):format(Short(o.customer), MoneyText(o.prepaid), how or "", What(o)))
+    end
+    Dash.Changed()
+    if Dash.Refresh then Dash.Refresh() end
+end
+
+-- Money in your mailbox from customers who owe you a payment ahead. A mail counts when its subject has
+-- the order number, or when it was sent after you accepted the order. Each mail is counted once.
+function Dash.ScanMail()
+    if not (GetInboxNumItems and GetInboxHeaderInfo) then return end
+    local waiting = OrderList(function(o) return o.status == "ACC" and o.payAhead ~= nil end)
+    if #waiting == 0 then return end
+    local now = time()
+    local seen = db.mailSeen
+    for i = #seen, 1, -1 do
+        if type(seen[i]) ~= "table" or now - (seen[i].sent or 0) > 31 * 86400 then table.remove(seen, i) end
+    end
+    local okN, n = pcall(GetInboxNumItems)
+    for i = 1, (okN and tonumber(n)) or 0 do
+        local ok, _, _, sender, subject, money, cod, daysLeft = pcall(GetInboxHeaderInfo, i)
+        money = ok and tonumber(money) or 0
+        if money > 0 and (tonumber(cod) or 0) == 0 and type(sender) == "string" then
+            local sent = now - (30 - (tonumber(daysLeft) or 30)) * 86400
+            local counted = false
+            for _, m in ipairs(seen) do
+                if m.money == money and SameName(m.sender, sender) and math.abs(m.sent - sent) < 300 then counted = true break end
+            end
+            if not counted then
+                for _, o in ipairs(waiting) do
+                    local tagged = type(subject) == "string" and subject:find(o.oid, 1, true) ~= nil
+                    if o.payAhead and SameName(o.customer, sender) and (tagged or sent >= (o.accepted or now) - 600) then
+                        seen[#seen + 1] = { sender = Short(sender), money = money, sent = sent }
+                        Dash.GotPayment(o, money, "by mail")
+                        break
+                    end
+                end
+            end
+        end
+    end
+end
+
+-- ---- fee offers ---------------------------------------------------------------------------------
+
+-- A customer offered a different delivery fee. Offers of your fee or more, of a fee you asked for,
+-- or of your take-on-their-own amount are taken; the rest wait for Take, Refuse or Counter.
+-- quiet: no alert (the new-order alert already says it).
+function Dash.OnOffer(o, amount, quiet)
+    if not (o and db.orders[o.key] and (IsPending(o) or IsActive(o)) and amount) then return end
+    amount = math.max(0, math.floor(amount))
+    if not o.fee and o.mapID then
+        if not o.plan then Replan(o) end
+        Quote(o)
+    end
+    local fee = o.fee or (Fee(o))
+    if not db.haggle.allow then
+        Tell(o, "INFO", ("Sorry, my delivery fee is fixed: %s."):format(Dash.FeeText()), nil, "NO:" .. fee)
+        return
+    end
+    -- never charge more than they offered, nor more than your own fee
+    local auto = db.haggle.autoAccept or 0
+    if amount >= fee then
+        o.offer = fee
+    elseif o.counter and amount >= o.counter then
+        o.offer = o.counter
+    elseif auto > 0 and amount >= auto then
+        o.offer = amount
+    else
+        o.offer = nil
+    end
+    if o.offer then
+        Dash.TakeOffer(o)
+        return
+    end
+    o.offer = amount
+    if not quiet then
+        Alert(("%s offers %s delivery for %s (your fee: %s). Click |cffffd200Offer!|r in the Dash window."):format(
+            Short(o.customer), MoneyText(amount), What(o), MoneyText(fee)))
+    end
+    Dash.Show()
+    Dash.Changed()
+end
+
+-- Use the offered fee for this order.
+function Dash.TakeOffer(o)
+    local fee = o and o.offer
+    if not (fee and db.orders[o.key]) then return end
+    o.offer, o.counter, o.agreedFee = nil, nil, fee
+    if o.status == "ACC" then
+        o.fee = fee
+        o.quote = (o.itemCost or 0) + fee
+        if o.awaitingOK then o.awaitingOK.quote = o.awaitingOK.itemCost + fee end
+    else
+        Quote(o)
+    end
+    local total = o.itemCost and (" That makes %s%s in all."):format(o.costLive and "" or "about ", MoneyText(o.quote)) or ""
+    Tell(o, "INFO", ("Deal: %s delivery for %s.%s"):format(MoneyText(fee), What(o), total), o.quote, "DEAL:" .. fee)
+    Print(("you took %s's offer: %s delivery for %s."):format(Short(o.customer), MoneyText(fee), What(o)))
+    Dash.Changed()
+    if Dash.Refresh then Dash.Refresh() end
+end
+
+function Dash.RefuseOffer(o)
+    if not (o and o.offer and db.orders[o.key]) then return end
+    o.offer = nil
+    local fee = o.fee or (Fee(o))
+    Tell(o, "INFO", ("Sorry, I can't go lower. The delivery fee for %s stays %s."):format(What(o), MoneyText(fee)),
+        nil, "NO:" .. fee)
+    Dash.Changed()
+    if Dash.Refresh then Dash.Refresh() end
+end
+
+-- Ask for a fee between their offer and yours. An offer of this much or more is then taken on its own.
+function Dash.CounterOffer(o, amount)
+    if not (o and db.orders[o.key] and amount) then return end
+    amount = math.max(0, math.floor(amount + 0.5))
+    o.offer, o.counter = nil, amount
+    Tell(o, "INFO", ("I can do %s delivery for %s.%s"):format(MoneyText(amount), What(o),
+        o.hasAddon and "" or " Whisper me ok to take it."), nil, "CT:" .. amount)
+    Print(("asked %s for %s delivery."):format(Short(o.customer), MoneyText(amount)))
+    if o.test then
+        Print("|cff888888(test) the practice customer will take it in 3 seconds.|r")
+        C_Timer.After(3, function() Safely(Dash.OnOffer, o, amount) end)
+    end
     Dash.Changed()
     if Dash.Refresh then Dash.Refresh() end
 end
@@ -1134,6 +1360,7 @@ local function Route()
         elseif o.status == "ACC" then
             o.eta = Trip(o)
             CheckPrice(o)
+            Dash.CheckPayAhead(o)
             if o.ready and not o.toldGot then
                 o.toldGot = true
                 Tell(o, "GOT", ("Got your %s - on my way! ETA %s."):format(What(o), o.eta and TimeText(o.eta) or "unknown"))
@@ -1143,7 +1370,8 @@ local function Route()
                     name = ("Deliver %s to %s"):format(What(o), Short(o.customer)) }
             elseif o.plan then
                 stops[#stops + 1] = { kind = "pick", order = o, mapID = o.plan.mapID, x = o.plan.x, y = o.plan.y,
-                    name = PickLabel(o) .. (o.awaitingOK and " (wait for their OK on the price)" or "") }
+                    name = PickLabel(o) .. (o.awaitingOK and " (wait for their OK on the price)"
+                        or o.payAhead and " (wait for their payment)" or "") }
             end
         end
     end
@@ -1408,7 +1636,8 @@ local function LearnPlace(kind)
 end
 
 -- What your orders still need that the open merchant sells. Orders whose items cost more here than
--- quoted wait until the customer OKs the new price (list.held counts them).
+-- quoted wait until the customer OKs the new price, and orders paid ahead wait for the money
+-- (list.held counts them).
 function Dash.BuyList()
     local list = { held = 0 }
     if not merchantOpen then return list end
@@ -1417,7 +1646,7 @@ function Dash.BuyList()
     for _, o in ipairs(OrderList(IsActive)) do
         if o.itemID and o.itemID > 0 and not o.ready then
             local cost = CurrentCost(o)
-            if o.awaitingOK or (cost and OverQuote(o, cost)) then
+            if o.awaitingOK or o.payAhead or (cost and OverQuote(o, cost)) then
                 list.held = list.held + 1
             else
                 need[o.itemID] = (need[o.itemID] or 0) + (o.qty - (o.inBags or 0))
@@ -1435,7 +1664,7 @@ end
 function Dash.BuyHere()
     local list = Dash.BuyList()
     if list.held > 0 then
-        Print(("%d order(s) cost more here than quoted - click Price to ask the customer first."):format(list.held))
+        Print(("%d order(s) wait for the customer: an OK on a new price (click Price) or money paid ahead."):format(list.held))
     end
     if #list == 0 then
         if list.held == 0 then Print("this vendor doesn't sell anything your orders still need.") end
@@ -1494,9 +1723,15 @@ local function TradePartner()
     return ok and name or nil
 end
 
+-- What a customer owes in this trade: the money ahead for an order that waits for it, otherwise the rest.
+function Dash.TradeOwed(o)
+    return o.payAhead or Dash.Owed(o)
+end
+
 local function OnTradeShow()
     trade.open, trade.orders, trade.before, trade.money = true, {}, {}, 0
     trade.partner = TradePartner()
+    trade.myMoney = GetMoney()
     Allocate()
     for _, o in ipairs(OrderList(IsActive)) do
         if SameName(o.customer, trade.partner) then
@@ -1506,10 +1741,17 @@ local function OnTradeShow()
         end
     end
     if #trade.orders > 0 then
-        local total = 0
-        for _, o in ipairs(trade.orders) do total = total + (o.quote or 0) end
-        Print(("trading with your customer %s - click |cffffd200Load trade|r to put the items in. They owe %s."):format(
-            Short(trade.partner), MoneyText(total)))
+        local total, ahead = 0, 0
+        for _, o in ipairs(trade.orders) do
+            if o.payAhead then ahead = ahead + o.payAhead else total = total + Dash.Owed(o) end
+        end
+        if ahead > 0 and total == 0 then
+            Print(("trading with your customer %s. They pay %s ahead for their items in this trade."):format(
+                Short(trade.partner), MoneyText(ahead)))
+        else
+            Print(("trading with your customer %s - click |cffffd200Load trade|r to put the items in. They owe %s."):format(
+                Short(trade.partner), MoneyText(total + ahead)))
+        end
         Dash.Show()
     end
 end
@@ -1517,18 +1759,30 @@ end
 local function OnTradeClosed()
     if not trade.open then return end
     trade.open = false
-    local orders, before, money = trade.orders, trade.before, trade.money
+    local orders, before, money, myMoney = trade.orders, trade.before, trade.money, trade.myMoney
     trade.orders = {}
     if #orders == 0 then return end
     C_Timer.After(2, function()
         Safely(function()
-            local gone = {}
+            local gone, delivered = {}, false
             for id, count in pairs(before) do gone[id] = count - BagCount(id) end
             for _, o in ipairs(orders) do
                 if db.orders[o.key] and o.itemID and (gone[o.itemID] or 0) >= o.qty then
                     gone[o.itemID] = gone[o.itemID] - o.qty
                     Finish(o, "DONE", "Delivered! Thanks for ordering with ForeverDash.", money)
                     money = 0
+                    delivered = true
+                end
+            end
+            -- no items changed hands: money they traded you counts as paid ahead
+            local gain = GetMoney() - (myMoney or GetMoney())
+            if not delivered and gain > 0 then
+                if money > 0 then gain = math.min(gain, money) end
+                for _, o in ipairs(orders) do
+                    if db.orders[o.key] and o.payAhead then
+                        Dash.GotPayment(o, gain, "in a trade")
+                        break
+                    end
                 end
             end
         end)
@@ -1583,7 +1837,8 @@ local CODE_TEXT = {
     ACC = "accepted - your dasher is shopping", GOT = "picked up - on the way", NEAR = "your dasher is here!",
 }
 
-function Dash.PlaceOrder(courier, itemText, qty, tip)
+-- offer: a delivery fee you'd like to pay instead of the dasher's own (optional)
+function Dash.PlaceOrder(courier, itemText, qty, tip, offer)
     if db.mine then Print("you already have an order going (/dash cancel to drop it).") return end
     if type(courier) ~= "string" or courier:find("[%s%d%p]") and not courier:find("%-") then
         Print("that isn't a character name: /dash order Name [item] x5")
@@ -1597,13 +1852,22 @@ function Dash.PlaceOrder(courier, itemText, qty, tip)
     local name = id and ItemName(id) or SafeText(Trim(StripLinks(itemText)), 60)
     local oid = tostring(math.random(100000, 999999))
     db.mine = { oid = oid, courier = courier, itemID = id or 0, name = name, qty = qty, tip = tip or 0,
-        status = "SENT", sent = time(), lastSent = spot, lastSentAt = time() }
+        status = "SENT", sent = time(), lastSent = spot, lastSentAt = time(),
+        offer = offer and { amount = offer, at = time() } or nil }
     offline[Short(courier):lower()] = nil
     SendTo(courier, "ORD", oid, id or 0, qty, tip or 0, spot.mapID, Enc(spot.x), Enc(spot.y), id and "" or name,
-        PROTOCOL, VERSION)
-    Print(("order sent to %s: %dx %s%s. Waiting for an answer..."):format(Short(courier), qty, name,
-        (tip or 0) > 0 and (", tip " .. MoneyText(tip)) or ""))
+        PROTOCOL, VERSION, offer or "")
+    Print(("order sent to %s: %dx %s%s%s. Waiting for an answer..."):format(Short(courier), qty, name,
+        (tip or 0) > 0 and (", tip " .. MoneyText(tip)) or "", offer and (", you offer " .. MoneyText(offer) .. " delivery") or ""))
     Dash.Changed()
+end
+
+-- Closes the popups that ask you about your order.
+function Dash.HideMyPopups()
+    if not StaticPopup_Hide then return end
+    StaticPopup_Hide("FOREVERDASH_NEWPRICE")
+    StaticPopup_Hide("FOREVERDASH_COUNTER")
+    StaticPopup_Hide("FOREVERDASH_MYOFFER")
 end
 
 function Dash.CancelMine()
@@ -1611,9 +1875,40 @@ function Dash.CancelMine()
     if not mine then Print("you have no order going.") return end
     SendTo(mine.courier, "CAN", mine.oid)
     db.mine = nil
-    if StaticPopup_Hide then StaticPopup_Hide("FOREVERDASH_NEWPRICE") end
-    Print("order cancelled.")
+    Dash.HideMyPopups()
+    Print("order cancelled." .. ((mine.prepaid or 0) > 0 and (" You paid %s ahead - %s should mail it back."):format(
+        MoneyText(mine.prepaid), Short(mine.courier)) or ""))
     Dash.Changed()
+end
+
+-- Offer your dasher a different delivery fee. They take it, refuse it, or ask for another amount.
+function Dash.MakeOffer(amount)
+    local mine = db.mine
+    if not mine then Print("you have no order going.") return end
+    if not amount then Print("type an amount, like 50s or 1g.") return end
+    amount = math.min(math.floor(amount), 100000000)
+    SendTo(mine.courier, "OFF", mine.oid, amount)
+    mine.offer, mine.counter = { amount = amount, at = time() }, nil
+    if StaticPopup_Hide then StaticPopup_Hide("FOREVERDASH_COUNTER") end
+    Print(("you offered %s %s as the delivery fee. Waiting for their answer..."):format(Short(mine.courier), MoneyText(amount)))
+    Dash.Changed()
+end
+
+-- Fills in the send-mail form with the money your dasher asked for ahead. You check it and click Send.
+function Dash.FillMail()
+    local mine = db.mine
+    if not (mine and mine.payAhead) then Print("your dasher hasn't asked you to pay ahead.") return end
+    if not (MailFrame and MailFrame:IsShown()) then Print("open a mailbox first, then click Fill in mail (or /dash mail).") return end
+    local to = mine.courier
+    local realm = to:match("%-(.+)$")
+    if realm and GetNormalizedRealmName and realm == GetNormalizedRealmName() then to = Short(to) end
+    if MailFrameTab_OnClick then pcall(MailFrameTab_OnClick, nil, 2) end
+    if SendMailNameEditBox then SendMailNameEditBox:SetText(to) end
+    if SendMailSubjectEditBox then SendMailSubjectEditBox:SetText("Dash " .. mine.oid) end
+    if SendMailRadioButton_OnClick then pcall(SendMailRadioButton_OnClick, 1) end   -- send money, not C.O.D.
+    if MoneyInputFrame_SetCopper and SendMailMoney then pcall(MoneyInputFrame_SetCopper, SendMailMoney, mine.payAhead) end
+    if SendMailFrame_Update then pcall(SendMailFrame_Update) end
+    Print(("the mail to %s with %s is filled in - check it and click Send."):format(Short(mine.courier), MoneyText(mine.payAhead)))
 end
 
 -- Keep your order at the new price your dasher sent.
@@ -1643,6 +1938,25 @@ local function SendPriceFrom(box, data)
     if not o then return end
     if not value then Print("that isn't an amount. Type it like 2g 89s.") return end
     Dash.SetPrice(o, value)
+end
+
+-- The dasher's counter-offer typed into the offer popup.
+function Dash.CounterFrom(box, data)
+    local o = type(data) == "table" and db.orders[data.key]
+    local value = box and ParseMoney(box:GetText())
+    if not o then return end
+    if not value then Print("type the fee you want, like 75s.") return end
+    Dash.CounterOffer(o, value)
+end
+
+-- Fills a popup's edit box and puts the cursor in it.
+function Dash.FillPopupBox(dialog, text)
+    local box = PopupEditBox(dialog)
+    if box then
+        box:SetText(text or "")
+        box:HighlightText()
+        box:SetFocus()
+    end
 end
 
 if StaticPopupDialogs then
@@ -1675,6 +1989,80 @@ if StaticPopupDialogs then
         OnCancel = function(_, _, reason) if reason == "clicked" then Dash.CancelMine() end end,
         timeout = 0, whileDead = true, hideOnEscape = false, showAlert = true,
     }
+    -- the dasher: a customer offered a different fee (Escape leaves the offer waiting)
+    StaticPopupDialogs.FOREVERDASH_OFFER = {
+        text = "%s",
+        button1 = "Take offer", button2 = "Refuse", button3 = "Counter",
+        hasEditBox = true, maxLetters = 24,
+        OnShow = function(self, data) Dash.FillPopupBox(self, type(data) == "table" and data.suggest) end,
+        OnAccept = function(_, data)
+            local o = type(data) == "table" and db.orders[data.key]
+            if o then Dash.TakeOffer(o) end
+        end,
+        OnCancel = function(_, data, reason)
+            local o = reason == "clicked" and type(data) == "table" and db.orders[data.key]
+            if o then Dash.RefuseOffer(o) end
+        end,
+        OnAlt = function(self, data) Dash.CounterFrom(PopupEditBox(self), data) end,
+        EditBoxOnEnterPressed = function(box, data)
+            Dash.CounterFrom(box, data)
+            box:GetParent():Hide()
+        end,
+        EditBoxOnEscapePressed = function(box) box:GetParent():Hide() end,
+        timeout = 0, whileDead = true, hideOnEscape = true, noCancelOnEscape = true,
+    }
+    -- the customer: offer a delivery fee
+    StaticPopupDialogs.FOREVERDASH_MYOFFER = {
+        text = "%s",
+        button1 = "Offer", button2 = CANCEL or "Cancel",
+        hasEditBox = true, maxLetters = 24,
+        OnShow = function(self) Dash.FillPopupBox(self, "") end,
+        OnAccept = function(self)
+            local box = PopupEditBox(self)
+            Dash.MakeOffer(box and ParseMoney(box:GetText()))
+        end,
+        EditBoxOnEnterPressed = function(box)
+            Dash.MakeOffer(ParseMoney(box:GetText()))
+            box:GetParent():Hide()
+        end,
+        EditBoxOnEscapePressed = function(box) box:GetParent():Hide() end,
+        timeout = 0, whileDead = true, hideOnEscape = true,
+    }
+    -- the customer: the dasher asked for a different fee
+    StaticPopupDialogs.FOREVERDASH_COUNTER = {
+        text = "%s",
+        button1 = "Take it", button2 = "No thanks",
+        OnAccept = function()
+            local mine = db.mine
+            if mine and mine.counter then Dash.MakeOffer(mine.counter) end
+        end,
+        OnCancel = function(_, _, reason)
+            local mine = db.mine
+            if reason == "clicked" and mine and mine.counter then
+                mine.counter = nil
+                Print("you kept the regular fee. You can still make another offer, or cancel the order.")
+                Dash.Changed()
+            end
+        end,
+        timeout = 0, whileDead = true, hideOnEscape = false, showAlert = true,
+    }
+end
+
+-- The dasher: opens the popup for a customer's fee offer.
+function Dash.AskOffer(o)
+    if not (o and o.offer) then return end
+    local fee = o.fee or o.offer
+    local mid = math.floor((o.offer + fee) / 200 + 0.5) * 100   -- halfway, in whole silver
+    StaticPopup_Show("FOREVERDASH_OFFER", ("%s offers %s delivery for %s.\nYour fee: %s\n\nTake it, refuse it, or type the fee you want and click Counter:")
+        :format(Short(o.customer), MoneyText(o.offer), What(o), MoneyText(fee)), nil, { key = o.key, suggest = MoneyText(mid) })
+end
+
+-- The customer: opens the popup to offer a delivery fee.
+function Dash.AskMyOffer()
+    local mine = db.mine
+    if not mine then Print("you have no order going.") return end
+    StaticPopup_Show("FOREVERDASH_MYOFFER", ("What delivery fee do you offer %s?%s\n(like 50s or 1g)"):format(
+        Short(mine.courier), mine.fee and ("\nTheir fee: " .. MoneyText(mine.fee)) or ""))
 end
 
 -- Opens the price box for an order, filled in with what the items cost here (if known).
@@ -1703,6 +2091,13 @@ local function CheckAnswer()
         Print(("no word from %s in 30 minutes, so your order was dropped."):format(Short(mine.courier)))
         db.mine = nil
         Dash.Changed()
+        return
+    end
+    -- a fee offer nobody answered (an older ForeverDash doesn't know offers)
+    if mine.offer and not mine.offer.warned and now - (mine.offer.at or now) > K.OFFER_WAIT then
+        mine.offer.warned = true
+        Print(("%s hasn't answered your fee offer yet. They may be busy, or their ForeverDash is too old for offers."):format(
+            Short(mine.courier)))
     end
 end
 
@@ -1750,8 +2145,11 @@ local function OnOrderMessage(sender, f)
         return
     end
     if isNew then
+        local offer = Int(f[12], 0, 100000000)
         SendTo(sender, "ST", o.oid, "RCV", 0, "", ("Order received. Waiting for %s to accept."):format(Me()))
-        Alert(("new order from %s: %s"):format(Short(sender), What(o)))
+        Alert(("new order from %s: %s%s"):format(Short(sender), What(o),
+            offer and (", offers " .. MoneyText(offer) .. " delivery") or ""))
+        if offer then Dash.OnOffer(o, offer, true) end
         Dash.Show()
     end
     Dash.Changed()
@@ -1781,14 +2179,46 @@ local function OnStatus(sender, f)
         Dash.Changed()
         return
     end
+    -- the delivery fee, fee offers and paying ahead ride along as "TAG:amount"
+    local tag, amount = tostring(f[7] or ""):match("^(%u+):(%d+)$")
+    amount = Int(amount, 0, 10000000000)
+    if amount then
+        if tag == "FEE" then
+            mine.fee = amount
+        elseif tag == "DEAL" or tag == "NO" then
+            if tag == "DEAL" and mine.pendingQuote and mine.fee then mine.pendingQuote = mine.pendingQuote - mine.fee + amount end
+            mine.fee, mine.offer, mine.counter = amount, nil, nil
+        elseif tag == "CT" then
+            mine.counter, mine.offer = amount, nil
+            if StaticPopup_Show then
+                StaticPopup_Show("FOREVERDASH_COUNTER", ("%s: %s\n\nTake %s as the delivery fee?"):format(Short(sender), text,
+                    MoneyText(amount)))
+            end
+        elseif tag == "PAY" then
+            mine.payAhead = amount > 0 and amount or nil
+        elseif tag == "PAID" then
+            mine.payAhead, mine.prepaid = nil, amount
+        end
+    end
+    if code == "INFO" then
+        if quote and quote > 0 then mine.quote = quote end
+        if tag == "CT" then Alert(Short(sender) .. ": " .. text) else Print(Short(sender) .. ": " .. text) end
+        Dash.Changed()
+        return
+    end
     if quote and quote > 0 then mine.quote = quote end
     if code == "DONE" or code == "DEC" or code == "CAN" or code == "BUSY" then
         Alert(Short(sender) .. ": " .. text)
         db.mine = nil
-        if StaticPopup_Hide then StaticPopup_Hide("FOREVERDASH_NEWPRICE") end
+        Dash.HideMyPopups()
     elseif CODE_TEXT[code] then
-        mine.status = code
-        if code == "NEAR" then Alert(Short(sender) .. ": " .. text) else Print(Short(sender) .. ": " .. text) end
+        -- a message about paying ahead doesn't move the order back a step
+        if not (tag == "PAY" or tag == "PAID") or mine.status == "SENT" or mine.status == "RCV" then mine.status = code end
+        if code == "NEAR" or tag == "PAY" then Alert(Short(sender) .. ": " .. text) else Print(Short(sender) .. ": " .. text) end
+        if tag == "PAY" and mine.payAhead then
+            Print("at a mailbox, click |cffffd200Fill in mail|r in the Dash window (or /dash mail) - or trade the money to your dasher.")
+            Dash.Show()
+        end
         if code == "GOT" and Dash.GPS and db.gps.auto then Dash.GPS.Show(true) end
     end
     Dash.Changed()
@@ -1835,23 +2265,34 @@ local function OnAddonMessage(prefix, msg, channel, sender)
     elseif cmd == "QOK" then
         local o = ValidOid(f[2]) and db.orders[Short(sender):lower() .. "#" .. f[2]]
         if o then Dash.PriceOK(o) end
+    elseif cmd == "OFF" then
+        local o = ValidOid(f[2]) and db.orders[Short(sender):lower() .. "#" .. f[2]]
+        local amount = Int(f[3], 0, 100000000)
+        if o and amount then Dash.OnOffer(o, amount) end
     elseif cmd == "ASK" then
         NoteVersion(sender, f[2])
         local key = Short(sender):lower()
         if db.open and GetTime() - (askReplied[key] or -999) > 30 then
             askReplied[key] = GetTime()
             local spot = MySpot()
-            -- the zone only: where exactly you are is for the customers you deliver to
-            SendTo(sender, "OPEN", db.fee.perMin, db.fee.base, spot and spot.mapID or "", VERSION)
+            local fee = db.fee
+            local flat = fee.mode == "flat"
+            -- the zone only: where exactly you are is for the customers you deliver to. (An older
+            -- ForeverDash reads the first two numbers as per minute + start fee.)
+            SendTo(sender, "OPEN", flat and 0 or fee.perMin, flat and fee.flat or fee.base, spot and spot.mapID or "",
+                VERSION, fee.mode, fee.flat, db.haggle.allow and 1 or 0)
         end
     elseif cmd == "OPEN" then
         NoteVersion(sender, f[5])
         if GetTime() - findAt > 60 then return end   -- only answers to your own /dash find
         local mapID = Int(f[4], 1, 100000)
         local perMin, base = Int(f[2], 0, 10000000) or 0, Int(f[3], 0, 10000000) or 0
-        Print(("|cffffd200%s|r is taking orders%s: %s per minute of travel%s. Order: /dash order %s [item] x5"):format(
-            Short(sender), mapID and (" in " .. MapName(mapID)) or "", MoneyText(perMin),
-            base > 0 and (" + " .. MoneyText(base)) or "", Short(sender)))
+        local flat = f[6] == "flat" and Int(f[7], 0, 100000000)
+        local feeText = flat and ("a flat " .. MoneyText(flat))
+            or (MoneyText(perMin) .. " per minute of travel" .. (base > 0 and (" + " .. MoneyText(base)) or ""))
+        Print(("|cffffd200%s|r is taking orders%s: %s%s. Order: /dash order %s [item] x5"):format(
+            Short(sender), mapID and (" in " .. MapName(mapID)) or "", feeText,
+            f[8] == "1" and ", open to fee offers" or "", Short(sender)))
     end
 end
 
@@ -1867,12 +2308,31 @@ local function OnWhisperAnswer(text, sender)
     local lower = text:lower()
     local keyed = lower:sub(1, #kw) == kw
     if keyed then lower = lower:sub(#kw + 1) end
+    -- "offer 50s": a different delivery fee for their order
+    local offerText = lower:match("^%s*offer%s+(%d[%w%.%s]*)$")
+    if offerText then
+        local amount = ParseMoney(offerText)
+        for _, o in pairs(db.orders) do
+            if type(o) == "table" and SameName(o.customer, sender) and (IsPending(o) or IsActive(o)) and amount then
+                Dash.OnOffer(o, math.min(amount, 100000000))
+                return true
+            end
+        end
+        if keyed then
+            Whisper(sender, ("To offer a fee, order first: %s [item] x5 offer 50s"):format(db.keyword))
+            return true
+        end
+        return false
+    end
     local word = lower:match("^%s*(%a+)%s*[%p]*%s*$")
     if not word then return false end
     for _, o in pairs(db.orders) do
         if type(o) == "table" and not o.hasAddon and SameName(o.customer, sender) then
             if o.awaitingOK and OK_WORDS[word] then
                 Dash.PriceOK(o)
+                return true
+            elseif o.counter and OK_WORDS[word] then
+                Dash.OnOffer(o, o.counter)
                 return true
             elseif NO_WORDS[word] and (o.awaitingOK or (keyed and word == "cancel")) then
                 Print(("%s cancelled their order (%s)."):format(Short(sender), What(o)))
@@ -1927,6 +2387,16 @@ local function OnWhisper(text, sender)
         tip = math.min(ParseMoney(tipText) or 0, 100000000)
         plain = plain:gsub("%f[%a][Tt][Ii][Pp]%s+%d[%w%.]*", " ")
     end
+    -- "offer 50s" (or "fee 50s"): the delivery fee they'd like to pay
+    local offer
+    for _, word in ipairs({ "[Oo][Ff][Ff][Ee][Rr]", "[Ff][Ee][Ee]" }) do
+        local offerText = plain:match("%f[%a]" .. word .. "%s+(%d[%w%.]*)")
+        if offerText then
+            offer = ParseMoney(offerText)
+            offer = offer and math.min(offer, 100000000)
+            plain = plain:gsub("%f[%a]" .. word .. "%s+%d[%w%.]*", " ")
+        end
+    end
     local qty = Int(plain:match("%f[%w][xX](%d+)"), 1, 1000000) or Int(plain:match("(%d+)[xX]%f[%W]"), 1, 1000000)
     plain = plain:gsub("%f[%w][xX]%d+", " ")
     plain = plain:gsub("%d+[xX]%f[%W]", " ")
@@ -1957,8 +2427,10 @@ local function OnWhisper(text, sender)
         Print(("order from %s (%s) is waiting for their location."):format(Short(sender), What(o)))
     else
         Whisper(sender, ("Got it: %s. I'll confirm in a moment."):format(What(o)))
-        Alert(("new order from %s: %s"):format(Short(sender), What(o)))
+        Alert(("new order from %s: %s%s"):format(Short(sender), What(o),
+            offer and (", offers " .. MoneyText(offer) .. " delivery") or ""))
     end
+    if offer then Dash.OnOffer(o, offer, true) end
     Dash.Show()
     Dash.Changed()
 end
@@ -2013,13 +2485,15 @@ end
 
 -- ---- advertising --------------------------------------------------------------------------------
 
-local DEFAULT_AD = "[ForeverDash] Delivery service open! I bring items from vendors or the AH to you, "
-    .. "{fee} per minute of travel + the item's cost. Whisper me: {keyword} [item] x5 with a map pin. "
+local DEFAULT_AD = "[ForeverDash] Delivery service open! I bring items from vendors or the AH to you for "
+    .. "{fee} + the item's cost. Whisper me: {keyword} [item] x5 with a map pin. "
     .. "Have ForeverDash? /dash order {name} [item]"
 
 local function AdText()
     local text = db.adText or DEFAULT_AD
-    text = text:gsub("{fee}", Literal(MoneyText(db.fee.perMin)))
+    -- {fee} is "1s per minute of travel" or "a flat 1g" (ad texts from 1.0.0 said "{fee} per minute of travel")
+    text = text:gsub("{fee} per minute of travel", "{fee}")
+    text = text:gsub("{fee}", Literal(Dash.FeeText(true)))
     text = text:gsub("{keyword}", Literal(db.keyword))
     text = text:gsub("{name}", Literal(Me()))
     if #text > 255 then text = text:sub(1, 255) end
@@ -2148,11 +2622,14 @@ local function BuildUI()
 
     UI.open = Button(f, "", 170, function() Dash.SetOpen(not db.open) end)
     UI.open:SetPoint("TOPRIGHT", -34, -10)
+    UI.settings = Button(f, "Settings", 80, function() if Dash.Settings then Dash.Settings.Toggle() end end)
+    UI.settings:SetPoint("RIGHT", UI.open, "LEFT", -6, 0)
 
     UI.fee = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
     UI.fee:SetPoint("TOPLEFT", 14, -40)
-    UI.fee:SetWidth(170)
+    UI.fee:SetWidth(262)
     UI.fee:SetJustifyH("LEFT")
+    UI.fee:SetWordWrap(false)
 
     UI.ad = Button(f, "Advertise", 96, function() Dash.Advertise() end)
     UI.ad:SetPoint("TOPRIGHT", -14, -34)
@@ -2160,7 +2637,7 @@ local function BuildUI()
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
         GameTooltip:SetText("Advertise your delivery service")
         GameTooltip:AddLine(AdText(), 1, 1, 1, true)
-        GameTooltip:AddLine("Change it: /dash adtext <text> ({fee}, {keyword}, {name} are filled in)", 0.7, 0.7, 0.7, true)
+        GameTooltip:AddLine("Change it in Settings, or with /dash adtext <text> ({fee}, {keyword}, {name} are filled in)", 0.7, 0.7, 0.7, true)
         GameTooltip:Show()
     end)
     UI.ad:SetScript("OnLeave", function() GameTooltip:Hide() end)
@@ -2205,8 +2682,8 @@ local function BuildUI()
         r.b3:SetPoint("RIGHT", -140, 0)
         r.b3:SetScript("OnEnter", function(self)
             GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-            GameTooltip:SetText("Change the price")
-            GameTooltip:AddLine("Type what the items really cost. A higher price asks the customer to OK it first; a lower one just tells them.", 1, 1, 1, true)
+            GameTooltip:SetText(self.tipTitle or "")
+            GameTooltip:AddLine(self.tipText or "", 1, 1, 1, true)
             GameTooltip:Show()
         end)
         r.b3:SetScript("OnLeave", function() GameTooltip:Hide() end)
@@ -2222,10 +2699,12 @@ local function BuildUI()
     UI.mine:SetPoint("BOTTOMLEFT", 14, 14)
     UI.mine:SetWidth(326)
     UI.mine:SetJustifyH("LEFT")
+    -- your own order's buttons, laid out from the right edge in Refresh (only the ones that apply show)
     UI.cancelMine = Button(f, "Cancel order", 96, function() Dash.CancelMine() end)
-    UI.cancelMine:SetPoint("BOTTOMRIGHT", -14, 12)
-    UI.keepMine = Button(f, "Keep order", 96, function() Dash.KeepPrice() end)
-    UI.keepMine:SetPoint("RIGHT", UI.cancelMine, "LEFT", -6, 0)
+    UI.keepMine = Button(f, "Keep order", 90, function() Dash.KeepPrice() end)
+    UI.offerMine = Button(f, "Offer fee", 80, function() Dash.AskMyOffer() end)
+    UI.mailMine = Button(f, "Fill in mail", 90, function() Dash.FillMail() end)
+    UI.myButtons = { UI.cancelMine, UI.keepMine, UI.offerMine, UI.mailMine }
 
     UI.frame = f
 end
@@ -2252,11 +2731,20 @@ local function OrderLine(o)
     if o.status == "ACC" and o.eta then money = money .. "  ETA " .. TimeText(o.eta) end
     if (o.tip or 0) > 0 then money = money .. " + tip " .. MoneyText(o.tip) end
     local text = ("%s  %s  - %s\n|cffaaaaaa%s   %s|r"):format(who, What(o), state, where, money)
-    -- the price: waiting for an OK, what was spent, or what the items cost here
-    if o.awaitingOK then
+    -- the third line: a fee offer, a price waiting for an OK, money to be paid ahead, money paid and
+    -- spent, or what the items cost here
+    if o.offer then
+        text = text .. ("\n|cffffd200offers %s delivery (your fee %s) - click Offer!|r"):format(MoneyText(o.offer),
+            MoneyText(o.fee or 0))
+    elseif o.awaitingOK then
         text = text .. ("\n|cffffd200new price %s sent - waiting for their OK|r"):format(MoneyText(o.awaitingOK.quote))
-    elseif (o.spent or 0) > 0 then
-        text = text .. ("\n|cffaaaaaaspent %s on the items|r"):format(MoneyText(o.spent))
+    elseif o.payAhead then
+        text = text .. ("\n|cffffd200waiting for %s paid ahead (mail or trade) - don't buy yet|r"):format(MoneyText(o.payAhead))
+    elseif (o.spent or 0) > 0 or (o.prepaid or 0) > 0 then
+        local parts = {}
+        if (o.prepaid or 0) > 0 then parts[#parts + 1] = "paid " .. MoneyText(o.prepaid) .. " ahead" end
+        if (o.spent or 0) > 0 then parts[#parts + 1] = "spent " .. MoneyText(o.spent) .. " on the items" end
+        text = text .. "\n|cff66dd66" .. table.concat(parts, ", ") .. "|r"
     elseif o.status == "ACC" and o.nowCost and not o.ready then
         local over = OverQuote(o, o.nowCost)
         text = text .. ("\n%sitems cost %s here (quoted %s)%s|r"):format(over and "|cffff4040" or "|cff66dd66",
@@ -2269,8 +2757,17 @@ end
 function Dash.Refresh()
     if not (UI.frame and UI.frame:IsShown()) then return end
     UI.open:SetText(db.open and "|cff00ff00Taking orders|r" or "|cffff4040Not taking orders|r")
-    UI.fee:SetText(("Fee %s/min%s, max %s"):format(MoneyText(db.fee.perMin),
-        db.fee.base > 0 and (" + " .. MoneyText(db.fee.base)) or "", MoneyText(db.fee.cap)))
+    local fee = db.fee
+    local feeText
+    if fee.mode == "flat" then
+        feeText = "Fee " .. MoneyText(fee.flat) .. " flat"
+    else
+        feeText = ("Fee %s%s/min%s"):format(fee.base > 0 and (MoneyText(fee.base) .. " + ") or "", MoneyText(fee.perMin),
+            fee.cap > 0 and (" (max " .. MoneyText(fee.cap) .. ")") or "")
+    end
+    if db.haggle.allow then feeText = feeText .. ", offers OK" end
+    if (db.payAhead or 0) > 0 then feeText = feeText .. ", prepay " .. MoneyText(db.payAhead) .. "+" end
+    UI.fee:SetText(feeText)
 
     local target = CurrentAdTarget()
     UI.adTarget:SetText("Post in: " .. (target and target.label or "?"))
@@ -2301,7 +2798,7 @@ function Dash.Refresh()
 
     if trade.open and #trade.orders > 0 then
         local owed = 0
-        for _, o in ipairs(trade.orders) do owed = owed + (o.quote or 0) end
+        for _, o in ipairs(trade.orders) do owed = owed + Dash.TradeOwed(o) end
         local ok, offered = pcall(GetTargetTradeMoney)
         offered = ok and tonumber(offered) or 0
         local mark = offered >= owed and "|cff00ff00paid|r" or "|cffff4040not yet|r"
@@ -2324,10 +2821,19 @@ function Dash.Refresh()
             r.text:SetText(OrderLine(o))
             r.b1:Show()
             r.b2:Show()
-            if o.status == "ACC" and not o.ready then
+            if o.offer then
+                r.b3:SetText("|cffffd200Offer!|r")
+                r.b3:SetScript("OnClick", function() Dash.AskOffer(o) end)
+                r.b3.tipTitle = "Fee offer"
+                r.b3.tipText = ("%s offers %s delivery instead of %s. Take it, refuse it, or ask for another amount."):format(
+                    Short(o.customer), MoneyText(o.offer), MoneyText(o.fee or 0))
+                r.b3:Show()
+            elseif o.status == "ACC" and not o.ready then
                 local over = o.nowCost and not o.awaitingOK and OverQuote(o, o.nowCost)
                 r.b3:SetText(over and "|cffff4040Price!|r" or "Price")
                 r.b3:SetScript("OnClick", function() Dash.AskPrice(o) end)
+                r.b3.tipTitle = "Change the price"
+                r.b3.tipText = "Type what the items really cost. A higher price asks the customer to OK it first; a lower one just tells them."
                 r.b3:Show()
             else
                 r.b3:Hide()
@@ -2367,6 +2873,18 @@ function Dash.Refresh()
                 MoneyText(mine.quote or 0))
         elseif mine.quote then
             parts[#parts + 1] = "cost " .. MoneyText(mine.quote)
+                .. (mine.fee and (" (" .. MoneyText(mine.fee) .. " delivery)") or "")
+        end
+        if mine.payAhead then
+            parts[#parts + 1] = ("|cffffd200pay %s ahead: mail it to %s or trade it|r"):format(MoneyText(mine.payAhead),
+                Short(mine.courier))
+        elseif (mine.prepaid or 0) > 0 then
+            parts[#parts + 1] = "paid " .. MoneyText(mine.prepaid) .. " ahead"
+        end
+        if mine.offer then
+            parts[#parts + 1] = "you offered " .. MoneyText(mine.offer.amount) .. " delivery"
+        elseif mine.counter then
+            parts[#parts + 1] = ("|cffffd200they ask %s delivery|r"):format(MoneyText(mine.counter))
         end
         if mine.eta and mine.etaAt then parts[#parts + 1] = "ETA " .. TimeText(mine.eta - (GetTime() - mine.etaAt)) end
         local d = mine.courierSpot and FromMe(mine.courierSpot)
@@ -2374,11 +2892,22 @@ function Dash.Refresh()
         UI.mine:SetText(table.concat(parts, "  -  "))
         UI.cancelMine:Show()
         UI.keepMine:SetShown(mine.pendingQuote ~= nil)
+        UI.offerMine:SetShown(mine.status ~= "SENT" and not mine.pendingQuote)
+        UI.mailMine:SetShown(mine.payAhead ~= nil)
     else
         UI.mine:SetText("|cffaaaaaaWant something brought to you? /dash order Name [item] x5  -  /dash find|r")
-        UI.cancelMine:Hide()
-        UI.keepMine:Hide()
+        for _, b in ipairs(UI.myButtons) do b:Hide() end
     end
+    -- the shown buttons line up from the right edge; your order's text gets the room left of them
+    local right = -14
+    for _, b in ipairs(UI.myButtons) do
+        if b:IsShown() then
+            b:ClearAllPoints()
+            b:SetPoint("BOTTOMRIGHT", right, 12)
+            right = right - b:GetWidth() - 6
+        end
+    end
+    UI.mine:SetWidth(560 - 14 + right - 8)
 end
 
 function Dash.Show()
@@ -2407,12 +2936,17 @@ function Dash.Test(rest)
     local spot = UserPinSpot() or MySpot()
     if not spot then Print("can't read your position here.") return end
     rest = rest or ""
+    -- "offer 50s": the practice customer offers that delivery fee
+    local offerText = rest:match("[Oo][Ff][Ff][Ee][Rr]%s+(%d[%w%.%s]*)$")
+    local offer = offerText and ParseMoney(offerText)
+    rest = rest:gsub("[Oo][Ff][Ff][Ee][Rr]%s+%d[%w%.%s]*$", "")
     local qty = Int(rest:match("[xX](%d+)"), 1, 1000) or 2
     local what = Trim((rest:gsub("[xX]%d+", "")))
     local id = ItemIDFrom(what) or 159
-    NewOrder({ customer = "Test Customer", oid = tostring(time()), itemID = id, qty = qty, tip = 0,
+    local o = NewOrder({ customer = "Test Customer", oid = tostring(time()), itemID = id, qty = qty, tip = 0,
         mapID = spot.mapID, x = spot.x, y = spot.y, hasAddon = false, test = true })
     Print("test order added. Its delivery spot is your map pin (or where you stand). Accept it in the window to see the route.")
+    if o and offer then Dash.OnOffer(o, offer) end
     Dash.Show()
     Dash.Changed()
 end
@@ -2444,6 +2978,9 @@ Dash.lib = {
     World = World, FromMe = FromMe, MySpot = MySpot, MapName = MapName, YardsText = YardsText,
     TimeText = TimeText, NewPin = NewPin, Paint = Paint, COLORS = COLORS, K = K, Print = Print, Short = Short,
     NextStop = function() return nextStop end, HBD = function() return HBD end,
+    -- for Settings.lua
+    MoneyText = MoneyText, ParseMoney = ParseMoney, AdText = AdText, DEFAULT_AD = DEFAULT_AD,
+    Redraw = function() dirty = true end,
 }
 
 -- ---- driver -------------------------------------------------------------------------------------
@@ -2561,6 +3098,8 @@ driver:RegisterEvent("TRADE_CLOSED")
 driver:RegisterEvent("TRADE_MONEY_CHANGED")
 driver:RegisterEvent("TRADE_ACCEPT_UPDATE")
 driver:RegisterEvent("GET_ITEM_INFO_RECEIVED")
+driver:RegisterEvent("MAIL_SHOW")
+driver:RegisterEvent("MAIL_INBOX_UPDATE")
 -- auction house events of the modern auction house (pcall: an unknown event name is an error)
 for _, name in ipairs({ "COMMODITY_SEARCH_RESULTS_UPDATED", "ITEM_SEARCH_RESULTS_UPDATED",
     "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED", "AUCTION_HOUSE_BROWSE_RESULTS_ADDED",
@@ -2642,6 +3181,15 @@ driver:SetScript("OnEvent", function(_, event, ...)
         C_Timer.After(0.2, function() Safely(LearnFlights) end)
     elseif event == "BAG_UPDATE_DELAYED" or event == "GET_ITEM_INFO_RECEIVED" then
         Dash.Changed()
+    elseif event == "MAIL_SHOW" then
+        local mine = db.mine
+        if mine and mine.payAhead then
+            Print(("%s is waiting for %s ahead - click |cffffd200Fill in mail|r in the Dash window (or /dash mail)."):format(
+                Short(mine.courier), MoneyText(mine.payAhead)))
+            Dash.Show()
+        end
+    elseif event == "MAIL_INBOX_UPDATE" then
+        Safely(Dash.ScanMail)
     elseif event == "TRADE_SHOW" then
         Safely(OnTradeShow)
     elseif event == "TRADE_CLOSED" then
@@ -2660,12 +3208,15 @@ end)
 local function OnOff(v) return v and "|cff00ff00on|r" or "|cffff4040off|r" end
 
 local function Help()
-    Print(("ForeverDash %s"):format(VERSION))
+    Print(("ForeverDash %s - /dash settings opens the settings window"):format(VERSION))
     Print("|cffffd200Dasher|r: /dash (window), /dash on or off (take orders), /dash ad (advertise in the channel picked in the window),")
-    Print("   /dash fee 1s [start fee] [max] (per minute of travel), /dash pickup (your map pin is where to get the next item),")
-    Print("   /dash price Name 2g 89s (send a customer the real item cost), /dash history, /dash test [item] x3 (practice order),")
+    Print("   /dash fee 1s [start fee] [max] (per minute of travel), /dash fee flat 1g (the same fee for every order),")
+    Print("   /dash offers on or off (customers may offer a fee), /dash payahead 5g (items this dear are paid first; 0 = never),")
+    Print("   /dash paid Name [amount] (mark money paid ahead), /dash pickup (your map pin is where to get the next item),")
+    Print("   /dash price Name 2g 89s (send a customer the real item cost), /dash history, /dash test [item] x3 offer 50s (practice order),")
     Print("   /dash adtext <text> or reset, /dash gps (route map), /dash gps auto on or off (pop up on its own), /dash gps reset")
-    Print("|cffffd200Customer|r: /dash order Name [item] x5 tip 50s, /dash ok (keep your order at a new price), /dash cancel, /dash find")
+    Print("|cffffd200Customer|r: /dash order Name [item] x5 tip 50s offer 50s, /dash offer 50s (offer a delivery fee),")
+    Print("   /dash ok (keep your order at a new price), /dash mail (fill in the mail to pay ahead), /dash cancel, /dash find")
     Print(("Settings: /dash nav %s (steer the map arrow), /dash flights %s (count flight paths), /dash lines %s, /dash replies %s (whisper customers without the addon), /dash keyword %s")
         :format(OnOff(db.nav), OnOff(db.flights), OnOff(db.lines), OnOff(db.replies), db.keyword))
 end
@@ -2690,20 +3241,60 @@ SlashCmdList.FOREVERDASH = function(msg)
         Dash.SetOpen(false)
     elseif cmd == "order" then
         local courier, what = rest:match("^(%S+)%s+(.+)$")
-        if not courier then Print("/dash order Name [item] x5 tip 50s") return end
-        local tip = 0
-        local tipText = what:match("%s[Tt][Ii][Pp]%s+(%d[%w%.%s]*)$")
-        if tipText then
-            tip = math.min(ParseMoney(tipText) or 0, 100000000)
-            what = what:gsub("%s[Tt][Ii][Pp]%s+%d[%w%.%s]*$", "")
+        if not courier then Print("/dash order Name [item] x5 tip 50s offer 50s") return end
+        -- "tip 50s" and "offer 50s" at the end, in either order
+        local tip, offer = 0, nil
+        for _ = 1, 2 do
+            local tipText = what:match("%s[Tt][Ii][Pp]%s+(%d[%w%.%s]*)$")
+            if tipText then
+                tip = math.min(ParseMoney(tipText) or 0, 100000000)
+                what = what:gsub("%s[Tt][Ii][Pp]%s+%d[%w%.%s]*$", "")
+            end
+            local offerText = what:match("%s[Oo][Ff][Ff][Ee][Rr]%s+(%d[%w%.%s]*)$")
+            if offerText then
+                offer = ParseMoney(offerText)
+                offer = offer and math.min(offer, 100000000)
+                what = what:gsub("%s[Oo][Ff][Ff][Ee][Rr]%s+%d[%w%.%s]*$", "")
+            end
         end
         local qty = Int(what:match("%s[xX](%d+)%s*$"), 1, 1000000) or Int(what:match("%s(%d+)[xX]?%s*$"), 1, 1000000)
         if qty then what = what:gsub("%s[xX]?%d+[xX]?%s*$", "") end
-        Dash.PlaceOrder(courier, what, math.min(1000, qty or 1), tip)
+        Dash.PlaceOrder(courier, what, math.min(1000, qty or 1), tip, offer)
     elseif cmd == "cancel" then
         Dash.CancelMine()
     elseif cmd == "ok" or cmd == "keep" then
         Dash.KeepPrice()
+    elseif cmd == "offer" then
+        if rest == "" then Dash.AskMyOffer() else Dash.MakeOffer(ParseMoney(rest)) end
+    elseif cmd == "mail" then
+        Dash.FillMail()
+    elseif cmd == "settings" or cmd == "options" or cmd == "config" then
+        if Dash.Settings then Dash.Settings.Toggle() end
+    elseif cmd == "paid" then
+        local who, amount = rest:match("^(%S+)%s*(.*)$")
+        local target
+        for _, o in ipairs(OrderList(IsActive)) do
+            if who and SameName(o.customer, who) and not target then target = o end
+        end
+        local value = amount ~= "" and ParseMoney(amount) or (target and target.payAhead)
+        if not target then
+            Print("/dash paid Name [amount] - Name must have an order you accepted.")
+        elseif not value or value <= 0 then
+            Print("how much did they pay? /dash paid Name 5g")
+        else
+            Dash.GotPayment(target, value, "(marked by hand)")
+        end
+    elseif cmd == "offers" or cmd == "haggle" then
+        db.haggle.allow = Toggle(db.haggle.allow)
+        Print("customers may offer a different fee: " .. OnOff(db.haggle.allow))
+        Dash.Refresh()
+    elseif cmd == "payahead" or cmd == "prepay" then
+        local value = ParseMoney(rest)
+        if rest ~= "" and value then db.payAhead = value end
+        Print((db.payAhead or 0) > 0 and ("items costing %s or more are paid for ahead, by mail or trade."):format(MoneyText(db.payAhead))
+            or "customers never pay ahead (/dash payahead 5g turns it on).")
+        Dash.Changed()
+        Dash.Refresh()
     elseif cmd == "price" then
         local who, amount = rest:match("^(%S+)%s*(.*)$")
         local target
@@ -2732,14 +3323,24 @@ SlashCmdList.FOREVERDASH = function(msg)
             Print("ad text: " .. AdText())
         end
     elseif cmd == "fee" then
-        local a, b, c = rest:match("^(%S*)%s*(%S*)%s*(%S*)")
-        local perMin, base, cap = ParseMoney(a), ParseMoney(b), ParseMoney(c)
-        if perMin then db.fee.perMin = perMin end
-        if base then db.fee.base = base end
-        if cap then db.fee.cap = cap end
-        Print(("delivery fee: %s per minute of travel%s, %s at most."):format(MoneyText(db.fee.perMin),
-            db.fee.base > 0 and (" + " .. MoneyText(db.fee.base) .. " to start") or "", MoneyText(db.fee.cap)))
+        local flatText = rest:lower():match("^flat%s*(.*)$")
+        if flatText then
+            -- /dash fee flat 1g: the same fee for every order
+            local flat = ParseMoney(flatText)
+            if flat then db.fee.flat = flat end
+            db.fee.mode = "flat"
+        elseif rest ~= "" then
+            -- /dash fee 1s [start fee] [max]: per minute of travel
+            local a, b, c = rest:match("^(%S*)%s*(%S*)%s*(%S*)")
+            local perMin, base, cap = ParseMoney(a), ParseMoney(b), ParseMoney(c)
+            if perMin then db.fee.perMin = perMin end
+            if base then db.fee.base = base end
+            if cap then db.fee.cap = cap end
+            db.fee.mode = "time"
+        end
+        Print("delivery fee: " .. Dash.FeeText() .. ".")
         Dash.Changed()
+        Dash.Refresh()
     elseif cmd == "gps" then
         local v = rest:lower()
         if v == "auto on" or v == "auto off" or v == "auto" then
@@ -2784,8 +3385,9 @@ SlashCmdList.FOREVERDASH = function(msg)
         Print(("%d recent deliveries, %s collected in trades."):format(#db.history, MoneyText(total)))
         for i = 1, math.min(10, #db.history) do
             local h = db.history[i]
-            Print(("  %s  %dx %s for %s%s"):format(date("%m/%d %H:%M", h.at), h.qty, h.item, h.customer,
-                (h.paid or 0) > 0 and (" - " .. MoneyText(h.paid)) or ""))
+            local note = (h.paid or 0) > 0 and (" - " .. MoneyText(h.paid)) or ""
+            if (h.refund or 0) > 0 then note = (" - |cffffd200cancelled: mail back the %s they paid ahead|r"):format(MoneyText(h.refund)) end
+            Print(("  %s  %dx %s for %s%s"):format(date("%m/%d %H:%M", h.at), h.qty, h.item, h.customer, note))
         end
     elseif cmd == "debug" then
         db.debug = not db.debug
