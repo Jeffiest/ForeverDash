@@ -2344,32 +2344,61 @@ local function OnWhisperAnswer(text, sender)
     return false
 end
 
+-- A map pin whispered by a customer without ForeverDash: where to bring an order that waits for one,
+-- or a new spot for orders that wait for Accept or are under way (they moved). Customers in your group
+-- are followed on their own, so their pins are left alone. Returns true when an order took the pin.
+function Dash.NewSpot(sender, mapID, x, y)
+    local unit = GroupUnit(sender)
+    if unit and UnitSpot(unit) then return false end
+    local took, moved = false, nil
+    for _, o in pairs(db.orders) do
+        if type(o) == "table" and not o.hasAddon and not o.test and SameName(o.customer, sender) then
+            local waiting = o.status == "NEEDLOC"
+            took = true
+            o.mapID, o.x, o.y = mapID, x, y
+            if waiting then
+                o.status = "NEW"
+                Alert(("order from %s: %s"):format(Short(sender), What(o)))
+            else
+                o.toldNear = nil
+                moved = moved or o
+            end
+        end
+    end
+    if moved then
+        local text = ("%s moved: their order (%s) now goes to %s."):format(Short(sender), What(moved), MapName(mapID))
+        if moved.status == "ACC" then Alert(text) else Print(text) end
+        Tell(moved, "INFO", "Got your new spot. I'll bring your order there.")
+    end
+    if took then
+        Dash.Show()
+        Dash.Changed()
+    end
+    return took
+end
+
 local function OnWhisper(text, sender)
     if type(text) ~= "string" or type(sender) ~= "string" then return end
-    if OnWhisperAnswer(text, sender) or not db.open then return end
+    if OnWhisperAnswer(text, sender) then return end
     local kw = db.keyword:lower()
     local lower = text:lower()
     local pinMap, pinX, pinY = text:match("|Hworldmap:(%d+):(%d+):(%d+)")
     pinMap, pinX, pinY = Int(pinMap, 1, 100000), Coord(pinX), Coord(pinY)
     local after = lower:sub(#kw + 1, #kw + 1)
     local starts = lower:sub(1, #kw) == kw and (after == "" or after:match("[%s|]") ~= nil)
+    -- "!dash" with only a map pin is a pin, not a new order
+    if starts and pinMap and not text:find("|Hitem:") then
+        local rest = text:sub(#kw + 1):gsub("|H.-|h.-|h", ""):gsub("|c%x%x%x%x%x%x%x%x", "")
+            :gsub("|cn[^:|]*:", ""):gsub("|r", "")
+        if not rest:find("%S") then starts = false end
+    end
 
-    -- a map pin for an order that is waiting for one
+    -- a map pin: where to bring their order, even after you've stopped taking new ones
     if not starts then
-        if pinMap and pinX and pinY then
-            for _, o in pairs(db.orders) do
-                if type(o) == "table" and o.status == "NEEDLOC" and SameName(o.customer, sender) then
-                    o.mapID, o.x, o.y = pinMap, pinX, pinY
-                    o.status = "NEW"
-                    Alert(("order from %s: %s"):format(Short(sender), What(o)))
-                    Dash.Show()
-                    Dash.Changed()
-                    return
-                end
-            end
-        end
+        if pinMap and pinX and pinY then Dash.NewSpot(sender, pinMap, pinX, pinY) end
         return
     end
+    if not db.open then return end
     local key = Short(sender):lower()
     if GetTime() - (lastWhisperOrder[key] or -999) < 3 then return end
     lastWhisperOrder[key] = GetTime()
