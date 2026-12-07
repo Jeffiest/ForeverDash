@@ -1,7 +1,7 @@
 ## Interface: 16001
 ## Title: |cffff6a00Forever|rDash
 ## Notes: Run a delivery service: take item orders from other players, get routed to the vendor, bank or auction house that has the item, then to the customer. /dash
-## Version: 1.1.0
+## Version: 1.1.1
 ## Author: Jeffie
 ## IconTexture: Interface\Icons\Ability_Rogue_Sprint
 ## OptionalDeps: WaypointUI, Blackthornes_TS, NaowhForever, Auctionator
