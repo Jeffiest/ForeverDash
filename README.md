@@ -142,6 +142,8 @@ ForeverDash is open source under the MIT license: https://github.com/Jeffiest/Fo
 
 Every release is tagged there (`v1.0.0`, `v1.1.0`, ...), so you can see exactly what each CurseForge file contains and what changed. Bug reports and ideas are welcome on the repository's Issues page.
 
+Each version tag is built by GitHub Actions (`.github/workflows/build.yml`): it checks that the Lua compiles with Lua 5.1, builds the zip from the tagged source and attaches it to the tag's GitHub release.
+
 To build the CurseForge zip yourself: `python tools/build.py` makes `dist/ForeverDash-<version>.zip`.
 
 ## Credits
