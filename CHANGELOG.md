@@ -1,5 +1,9 @@
 # ForeverDash changelog
 
+## Unreleased
+
+- **New map pin, new spot:** a customer without ForeverDash who moves can whisper a new map pin, and their order goes to the new spot. This works while the order waits for Accept and after you've accepted it, even if you've stopped taking new orders. You're told where they went, and they're told you got it. `!dash` with only a pin counts as a pin, not a new order. Before, a pin was only used while the order was still waiting for one.
+
 ## 1.1.0
 
 - **Settings window:** a **Settings** button in the Dash window (or `/dash settings`) sets your delivery fee, fee offers, paying ahead, the whisper keyword and replies, the map arrow, dotted lines, flight paths, the GPS and your ad text.
